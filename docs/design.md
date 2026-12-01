@@ -55,6 +55,14 @@ files and its own settings there (`CLAUDE.md`, memory, hooks).
   first asks pi how many messages the session has (`get_state`).
 - `run()` is one message on a new conversation without a session. Kuterlapa
   uses it.
+- One message gets one answer. Claude Code may send a subagent or a long
+  shell command to the background. Then its first `result` says that the
+  work still runs, and the real answer comes in a later `result`, after
+  the message has ended. Lejce therefore starts Claude Code with
+  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.
+- A subagent's tool calls come as whole messages marked with
+  `parent_tool_use_id`. `Activity` keeps them as steps under the step that
+  started the subagent, and `to_json` puts them in that step's `steps`.
 
 ## MCP servers
 

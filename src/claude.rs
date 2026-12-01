@@ -10,6 +10,14 @@ use crate::run::{Permissions, Session, Setup};
 use serde_json::{json, Value};
 use std::process::ChildStdin;
 
+/// The environment for Claude Code. Its subagents and long shell commands
+/// may otherwise go to the background: then the first `result` says the
+/// work still runs, and the real answer comes in another `result` after
+/// the message has ended, where the next message would read it.
+pub(crate) fn env() -> Vec<(String, String)> {
+    vec![("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS".into(), "1".into())]
+}
+
 pub(crate) fn args(setup: &Setup) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |words: &[&str]| a.extend(words.iter().map(|w| w.to_string()));

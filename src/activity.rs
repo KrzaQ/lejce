@@ -31,7 +31,15 @@ pub struct Step {
     pub state: StepState,
     /// The start of the result, in one line.
     pub result: String,
+    /// The id of the step that started the subagent which made this call
+    /// (Claude Code's `parent_tool_use_id`). None for the engine's own
+    /// calls.
+    parent: Option<String>,
 }
+
+/// Claude Code's subagent calls this to give its answer back: a detail of
+/// the hand-over, not work to show.
+const HANDBACK: &str = "SubagentHandback";
 
 /// One window of a plan's usage limit, as Claude reports it.
 #[derive(Clone, Debug, PartialEq)]
@@ -171,6 +179,10 @@ impl Activity {
     }
 
     fn start_step(&mut self, id: &str, name: &str) {
+        self.start_step_under(id, name, None);
+    }
+
+    fn start_step_under(&mut self, id: &str, name: &str, parent: Option<&str>) {
         let name = self.prefixes.iter().fold(name, |n, prefix| {
             n.strip_prefix(prefix.as_str()).unwrap_or(n)
         });
@@ -180,6 +192,7 @@ impl Activity {
             detail: String::new(),
             state: StepState::Running,
             result: String::new(),
+            parent: parent.map(String::from),
         });
     }
 
@@ -198,6 +211,28 @@ impl Activity {
         }
     }
 
+    /// The steps under `parent` (None: the engine's own) as JSON. A step
+    /// that started a subagent holds the subagent's steps in `steps`.
+    fn steps_json(&self, parent: Option<&str>) -> Vec<Value> {
+        self.steps
+            .iter()
+            .filter(|s| s.parent.as_deref() == parent)
+            .map(|s| {
+                let state = match s.state {
+                    StepState::Running => "running",
+                    StepState::Done => "done",
+                    StepState::Failed => "failed",
+                };
+                let mut step = json!({ "name": s.name, "detail": s.detail, "state": state, "result": s.result });
+                let inner = self.steps_json(Some(&s.id));
+                if !inner.is_empty() {
+                    step["steps"] = json!(inner);
+                }
+                step
+            })
+            .collect()
+    }
+
     /// pi's own figure (`get_session_stats`), which it uses for compaction.
     pub fn set_context(&mut self, tokens: Option<u64>, window: Option<u64>) {
         if let Some(tokens) = tokens {
@@ -212,18 +247,7 @@ impl Activity {
     /// latest thinking goes with it: it shows later why the model did
     /// something.
     pub fn to_json(&self) -> Value {
-        let steps: Vec<Value> = self
-            .steps
-            .iter()
-            .map(|s| {
-                let state = match s.state {
-                    StepState::Running => "running",
-                    StepState::Done => "done",
-                    StepState::Failed => "failed",
-                };
-                json!({ "name": s.name, "detail": s.detail, "state": state, "result": s.result })
-            })
-            .collect();
+        let steps = self.steps_json(None);
         let mut value = json!({
             "input": self.input,
             "output": self.output(),
@@ -321,16 +345,28 @@ impl Activity {
                 }
                 true
             }
-            // The whole message: the tool calls with their arguments.
+            // The whole message: the tool calls with their arguments. A
+            // subagent's messages come only whole, marked with the step
+            // that started it, so its calls start here.
             Some("assistant") => {
+                let parent = e["parent_tool_use_id"].as_str();
                 let mut changed = false;
                 for block in e["message"]["content"].as_array().into_iter().flatten() {
-                    if block["type"] == "tool_use" {
-                        let detail = arguments(&block["input"]);
-                        if let Some(step) = self.step(str(&block["id"])) {
-                            step.detail = detail;
-                            changed = true;
+                    if block["type"] != "tool_use" {
+                        continue;
+                    }
+                    let id = str(&block["id"]);
+                    if self.step(id).is_none() {
+                        match parent {
+                            Some(parent) if block["name"] != HANDBACK => {
+                                self.start_step_under(id, str(&block["name"]), Some(parent))
+                            }
+                            _ => continue,
                         }
+                    }
+                    if let Some(step) = self.step(id) {
+                        step.detail = arguments(&block["input"]);
+                        changed = true;
                     }
                 }
                 changed
@@ -772,6 +808,31 @@ mod tests {
                 ms: None,
             }]
         );
+    }
+
+    #[test]
+    fn claude_subagent_steps_go_under_its_step() {
+        let lines = [
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a1","name":"Agent","input":{}}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"description":"List files"}}]}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"a1","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"type":"user","parent_tool_use_id":"a1","message":{"content":[{"type":"tool_result","tool_use_id":"b1","content":"a.txt"}]}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"a1","message":{"content":[{"type":"tool_use","id":"h1","name":"SubagentHandback","input":{}}]}}"#,
+            r#"{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"a1","content":"a.txt"}]}}"#,
+        ];
+        let mut a = Activity::new(Engine::Claude, &[]);
+        for line in lines {
+            a.line(line);
+        }
+        let steps = &a.to_json()["steps"];
+        assert_eq!(steps.as_array().unwrap().len(), 1);
+        assert_eq!(steps[0]["name"], "Agent");
+        assert_eq!(steps[0]["state"], "done");
+        let inner = steps[0]["steps"].as_array().unwrap();
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0]["name"], "Bash");
+        assert_eq!(inner[0]["detail"], "ls");
+        assert_eq!(inner[0]["state"], "done");
     }
 
     #[test]

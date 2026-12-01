@@ -369,7 +369,7 @@ impl Conversation {
         // A remote engine reaches local servers through forwarded ports.
         let (setup, forwards) = &remote(setup)?;
         let (args, env) = match engine {
-            Engine::Claude => (claude::args(setup), Vec::new()),
+            Engine::Claude => (claude::args(setup), claude::env()),
             Engine::Pi => pi::args(setup).map_err(io(format!("writing the {engine} extension")))?,
             Engine::Codex => (codex::args(setup), Vec::new()),
         };
