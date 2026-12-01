@@ -22,11 +22,17 @@ use std::{error, fmt};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tools {
     /// The engine's own tools to keep, by the engine's names: "WebSearch"
-    /// or "Bash" for Claude Code, "bash" for pi. Engines judge each call
-    /// with their own permission rules.
-    pub builtin: Vec<String>,
+    /// or "Bash" for Claude Code, "bash" for pi. None keeps all of them,
+    /// as when the user runs the engine in a terminal. Engines judge each
+    /// call with their own permission rules.
+    pub builtin: Option<Vec<String>>,
     /// MCP servers, with all their tools.
     pub servers: Vec<McpServer>,
+    /// Claude Code: also the MCP servers that its own settings name on the
+    /// engine's machine. False keeps only `servers`. pi and Codex always
+    /// load the servers in their own settings: pi registers `servers` with
+    /// its own MCP support, so it cannot turn that support off.
+    pub own_servers: bool,
     pub permissions: Permissions,
 }
 
@@ -55,7 +61,8 @@ pub enum Permissions {
     /// The user: each such call becomes a `Question` with no options for
     /// the program's `ask`, and `Answer::Yes` lets it run. Claude Code
     /// sends these over its own output (`--permission-prompt-tool stdio`),
-    /// so it works over SSH too. pi's extensions ask through `ask` anyway.
+    /// so it works over SSH too. pi gets an extension (pi-ask.ts) that asks
+    /// before every tool call; its other extensions still judge each call.
     Ask,
 }
 

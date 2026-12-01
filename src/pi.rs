@@ -1,12 +1,13 @@
 //! pi in its RPC mode (`pi --mode rpc`): each message goes in as a command,
 //! and the input stays open, so that pi's extensions can ask the user
 //! (pi-censor asks before a call it is unsure of) and the next message can
-//! follow. pi has no MCP support of its own; a small extension (pi-mcp.ts)
-//! registers the conversation's servers.
+//! follow. A small extension (pi-mcp.ts) registers the conversation's MCP
+//! servers with pi's own MCP support, and another (pi-ask.ts) asks the user
+//! before each tool call when the permissions say so.
 
 use crate::activity::Activity;
 use crate::question::{Answer, Question};
-use crate::run::{Session, Setup};
+use crate::run::{Permissions, Session, Setup};
 use crate::Host;
 use serde_json::{json, Value};
 use std::io::{self, Write};
@@ -16,7 +17,10 @@ use std::process::{ChildStdin, Stdio};
 type Env = Vec<(String, String)>;
 
 /// The extension that gives pi the MCP servers named in LEJCE_MCP_SERVERS.
-const EXTENSION: &str = include_str!("pi-mcp.ts");
+const MCP: (&str, &str) = ("lejce-pi-mcp.ts", include_str!("pi-mcp.ts"));
+
+/// The extension that asks the user before each tool call.
+const ASK: (&str, &str) = ("lejce-pi-ask.ts", include_str!("pi-ask.ts"));
 
 /// The arguments, and the environment the extension reads. The request
 /// itself goes in later, as an RPC command (`send`).
@@ -37,16 +41,23 @@ pub(crate) fn args(setup: &Setup) -> io::Result<(Vec<String>, Env)> {
         Some(tools) => {
             if !tools.servers.is_empty() {
                 a.push("-e".into());
-                a.push(extension(setup)?);
+                a.push(extension(setup, MCP)?);
                 env.push(("LEJCE_MCP_SERVERS".into(), servers(setup).to_string()));
             }
-            let names: Vec<String> = tools
-                .builtin
-                .iter()
-                .cloned()
-                .chain(tools.servers.iter().map(|s| format!("mcp__{}__*", s.name)))
-                .collect();
-            a.extend(["--tools".into(), names.join(",")]);
+            if tools.permissions == Permissions::Ask {
+                a.push("-e".into());
+                a.push(extension(setup, ASK)?);
+            }
+            // Only the named tools and the servers'; without a list, all
+            // of them, the servers in pi's own settings too.
+            if let Some(builtin) = &tools.builtin {
+                let names: Vec<String> = builtin
+                    .iter()
+                    .cloned()
+                    .chain(tools.servers.iter().map(|s| format!("mcp__{}__*", s.name)))
+                    .collect();
+                a.extend(["--tools".into(), names.join(",")]);
+            }
         }
         None => a.push("--no-tools".into()),
     }
@@ -88,12 +99,12 @@ fn servers(setup: &Setup) -> Value {
 /// Where the extension lives on a remote machine.
 const REMOTE_FOLDER: &str = "~/.cache/lejce";
 
-/// Writes the extension where pi runs, if it is not there yet or changed:
-/// to the program's folder here, or to REMOTE_FOLDER on a remote machine.
-/// Returns its path, as pi on that machine sees it.
-fn extension(setup: &Setup) -> io::Result<String> {
+/// Writes an extension (its file name and text) where pi runs, if it is not
+/// there yet or changed: to the program's folder here, or to REMOTE_FOLDER
+/// on a remote machine. Returns its path, as pi on that machine sees it.
+fn extension(setup: &Setup, (name, text): (&str, &str)) -> io::Result<String> {
     if let Host::Ssh { destination, .. } = &setup.host {
-        let path = format!("{REMOTE_FOLDER}/lejce-pi-mcp.ts");
+        let path = format!("{REMOTE_FOLDER}/{name}");
         let script = format!("mkdir -p {REMOTE_FOLDER} && cat > {path}");
         let host = Host::Ssh {
             destination: destination.clone(),
@@ -107,16 +118,16 @@ fn extension(setup: &Setup) -> io::Result<String> {
         copy.stdin
             .take()
             .expect("piped stdin")
-            .write_all(EXTENSION.as_bytes())?;
+            .write_all(text.as_bytes())?;
         if !copy.wait()?.success() {
             return Err(io::Error::other(format!("cannot copy it to {destination}")));
         }
         return Ok(path);
     }
-    let path = setup.files.join("lejce-pi-mcp.ts");
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(EXTENSION) {
+    let path = setup.files.join(name);
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
         std::fs::create_dir_all(&setup.files)?;
-        std::fs::write(&path, EXTENSION)?;
+        std::fs::write(&path, text)?;
     }
     Ok(path.to_string_lossy().into_owned())
 }
@@ -325,8 +336,9 @@ mod tests {
             session: Session::None,
             disable_hooks: false,
             tools: Some(Tools {
-                builtin: vec!["bash".into()],
+                builtin: Some(vec!["bash".into()]),
                 servers: vec![McpServer::stdio("tools", "server", vec!["--x".into()])],
+                own_servers: false,
                 permissions: Default::default(),
             }),
             files: files.clone(),
@@ -336,7 +348,7 @@ mod tests {
         assert_eq!(at("--tools"), "bash,mcp__tools__*");
         assert_eq!(at("--append-system-prompt"), "Be brief.");
         assert_eq!(at("--thinking"), "off");
-        assert_eq!(std::fs::read_to_string(at("-e")).unwrap(), EXTENSION);
+        assert_eq!(std::fs::read_to_string(at("-e")).unwrap(), MCP.1);
         assert_eq!(
             env,
             [(
@@ -345,6 +357,34 @@ mod tests {
                     .to_string()
             )]
         );
+        let _ = std::fs::remove_dir_all(files);
+    }
+
+    #[test]
+    fn all_tools_and_the_ask_extension() {
+        let files = std::env::temp_dir().join(format!("lejce-test-ask-{}", std::process::id()));
+        let setup = Setup {
+            engine: Engine::Pi,
+            host: Host::Local { folder: None },
+            model: "local/model".into(),
+            effort: None,
+            system: "Be brief.".into(),
+            project: true,
+            session: Session::None,
+            disable_hooks: false,
+            tools: Some(Tools {
+                builtin: None,
+                servers: Vec::new(),
+                own_servers: true,
+                permissions: Permissions::Ask,
+            }),
+            files: files.clone(),
+        };
+        let (args, env) = args(&setup).unwrap();
+        assert!(!args.contains(&"--tools".to_string()), "{args:?}");
+        assert!(env.is_empty());
+        let at = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
+        assert_eq!(std::fs::read_to_string(at("-e")).unwrap(), ASK.1);
         let _ = std::fs::remove_dir_all(files);
     }
 }

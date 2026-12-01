@@ -72,10 +72,11 @@ pub(crate) fn thread(setup: &Setup) -> Value {
     let (sandbox, policy, reviewer) = match &setup.tools {
         None => ("read-only", "never", "user"),
         Some(tools) => {
-            let sandbox = if tools.builtin.is_empty() {
-                "read-only"
-            } else {
-                "workspace-write"
+            // An empty list of its own tools leaves Codex its shell, but
+            // only to read.
+            let sandbox = match &tools.builtin {
+                Some(builtin) if builtin.is_empty() => "read-only",
+                _ => "workspace-write",
             };
             match tools.permissions {
                 // The auto reviewer judges what would ask the user.
@@ -278,7 +279,7 @@ mod tests {
         assert_eq!(none["params"]["sandbox"], "read-only");
         assert_eq!(none["params"]["baseInstructions"], "Be brief.");
         let tools = Tools {
-            builtin: vec!["shell".into()],
+            builtin: Some(vec!["shell".into()]),
             permissions: Permissions::Ask,
             ..Default::default()
         };

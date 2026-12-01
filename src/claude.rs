@@ -35,12 +35,17 @@ pub(crate) fn args(setup: &Setup) -> Vec<String> {
     ]);
     push(&["--thinking-display", "summarized"]);
     match &setup.tools {
-        // Its own tools stay off except those named.
         Some(tools) => {
-            push(&["--tools", &tools.builtin.join(",")]);
+            // Only the named tools; without a list, all of them.
+            if let Some(builtin) = &tools.builtin {
+                push(&["--tools", &builtin.join(",")]);
+            }
             if !tools.servers.is_empty() {
                 let config = mcp_config(&tools.servers).to_string();
-                push(&["--mcp-config", &config, "--strict-mcp-config"]);
+                push(&["--mcp-config", &config]);
+            }
+            if !tools.own_servers {
+                push(&["--strict-mcp-config"]);
             }
             match tools.permissions {
                 Permissions::Auto => push(&["--permission-mode", "auto"]),
@@ -237,8 +242,9 @@ mod tests {
     #[test]
     fn with_a_server() {
         let tools = Tools {
-            builtin: vec!["WebSearch".into(), "Bash".into()],
+            builtin: Some(vec!["WebSearch".into(), "Bash".into()]),
             servers: vec![McpServer::stdio("tools", "server", vec![])],
+            own_servers: false,
             permissions: Permissions::Auto,
         };
         let args = args(&setup(Some(tools), Session::None));
@@ -248,6 +254,21 @@ mod tests {
             at("--mcp-config"),
             r#"{"mcpServers":{"tools":{"args":[],"command":"server"}}}"#
         );
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
         assert_eq!(at("--permission-mode"), "auto");
+    }
+
+    #[test]
+    fn all_tools_and_own_servers_as_in_a_terminal() {
+        let tools = Tools {
+            builtin: None,
+            servers: vec![McpServer::http("board", "http://127.0.0.1:9/mcp")],
+            own_servers: true,
+            permissions: Permissions::Auto,
+        };
+        let args = args(&setup(Some(tools), Session::None));
+        assert!(!args.contains(&"--tools".to_string()), "{args:?}");
+        assert!(args.contains(&"--mcp-config".to_string()));
+        assert!(!args.contains(&"--strict-mcp-config".to_string()));
     }
 }

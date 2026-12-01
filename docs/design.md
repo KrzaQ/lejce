@@ -62,8 +62,19 @@ The program gives a list of MCP servers. Each engine takes them its own way:
 
 - Claude Code: `--mcp-config` (stdio or HTTP servers);
 - Codex: `-c mcp_servers.<name>...`;
-- pi: no MCP support of its own, so an extension (`src/pi-mcp.ts`) reads
-  the servers from an environment variable and registers them.
+- pi: an extension (`src/pi-mcp.ts`) reads the servers from an
+  environment variable and registers them with pi's own MCP support.
+
+The engine's own MCP servers, from its settings on its machine, come too
+when `Tools::own_servers` is true. Then the engine sees what it sees in a
+terminal. False keeps only the program's servers: Claude Code gets
+`--strict-mcp-config`. pi and Codex always load their own servers. pi
+cannot drop them, because its MCP support also carries the program's
+servers.
+
+`Tools::builtin` names the engine's own tools to keep. None keeps all of
+them, again as in a terminal. An empty list keeps none, and Codex then
+keeps its shell, but only to read.
 
 A server on this machine and an engine on another machine meet through SSH.
 The program marks such an HTTP server `forward`. Lejce picks a random port
@@ -73,7 +84,7 @@ with `ExitOnForwardFailure`, and points the engine's configuration at
 without its tools. A stdio server runs where the engine runs, so over SSH
 its command must exist on the remote machine.
 
-Over SSH, pi's extension goes to `~/.cache/lejce/` on the remote machine,
+Over SSH, pi's extensions go to `~/.cache/lejce/` on the remote machine,
 and the server list goes through `env` on the remote command line.
 
 The forwarded port is open only on the remote machine's loopback
@@ -108,10 +119,14 @@ The program shows the question and returns the answer through Lejce.
 
 `Tools::permissions` says who decides a tool call that the engine's own
 rules do not settle. `Permissions::Auto` lets the engine's classifier
-decide: Claude Code's `auto` mode, Codex's auto reviewer. `Permissions::Ask`
-asks the user: Claude Code's `default` mode with the prompts above, Codex's
-`untrusted` policy. The user's own allow rules still apply, so a call they
-already allow does not ask.
+decide: Claude Code's `auto` mode, Codex's auto reviewer, and for pi its
+own extensions (a permission classifier, if the user has one).
+`Permissions::Ask` asks the user: Claude Code's `default` mode with the
+prompts above, Codex's `untrusted` policy. The user's own allow rules still
+apply, so a call they already allow does not ask. pi has no such mode, so
+Lejce gives it an extension (`src/pi-ask.ts`) that asks before every tool
+call. pi's other extensions still judge each call, so a classifier that is
+unsure may ask too.
 
 ## Cancelling
 

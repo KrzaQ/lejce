@@ -10,6 +10,8 @@
 //!                        forwarded to a remote engine)
 //!   --no-hooks           turn off the user's Claude Code hooks
 //!   --shell              give the engine its own shell tool
+//!   --all-tools          give the engine all its own tools, as in a terminal
+//!   --own-mcp            Claude Code: also the MCP servers in its settings
 //!   --ask                ask the user before tool calls the engine's rules
 //!                        do not settle (otherwise its classifier decides)
 //!   --allow              answer the engine's questions with yes, or with
@@ -72,12 +74,14 @@ fn main() {
         .map(|(name, url)| McpServer::http(name, url))
         .collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
-    let builtin: Vec<String> = match (flag("--shell"), engine) {
-        (false, _) => Vec::new(),
-        (true, Engine::Pi) => vec!["bash".into()],
-        (true, Engine::Codex) => vec!["shell".into()],
-        (true, _) => vec!["Bash".into()],
+    let builtin: Option<Vec<String>> = match (flag("--all-tools"), flag("--shell"), engine) {
+        (true, _, _) => None,
+        (false, false, _) => Some(Vec::new()),
+        (false, true, Engine::Pi) => Some(vec!["bash".into()]),
+        (false, true, Engine::Codex) => Some(vec!["shell".into()]),
+        (false, true, _) => Some(vec!["Bash".into()]),
     };
+    let any_tools = builtin.as_ref().is_none_or(|b| !b.is_empty());
     let permissions = if flag("--ask") {
         Permissions::Ask
     } else {
@@ -90,9 +94,10 @@ fn main() {
         effort: None,
         system: "You are a helpful assistant. Answer briefly.".into(),
         project: true,
-        tools: (!servers.is_empty() || !builtin.is_empty()).then_some(Tools {
+        tools: (!servers.is_empty() || any_tools).then_some(Tools {
             builtin,
             servers,
+            own_servers: flag("--own-mcp"),
             permissions,
         }),
         session,
