@@ -383,6 +383,17 @@ impl Activity {
                 }
                 changed
             }
+            // A result with no turn and no text answers nothing. A resumed
+            // session that had work in the background sends one before it
+            // reads the message; taken as the answer, it ended the message
+            // while the engine went on working on it.
+            Some("result")
+                if e["num_turns"].as_u64() == Some(0)
+                    && str(&e["result"]).trim().is_empty()
+                    && !e["is_error"].as_bool().unwrap_or(false) =>
+            {
+                false
+            }
             Some("result") => {
                 // The window of the model that did most of the reading: the
                 // requested one, not one Claude Code used on the side.
@@ -808,6 +819,19 @@ mod tests {
                 ms: None,
             }]
         );
+    }
+
+    #[test]
+    fn claude_empty_result_without_a_turn_is_not_the_answer() {
+        let mut a = Activity::new(Engine::Claude, &[]);
+        a.line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"","num_turns":0}"#,
+        );
+        assert!(!a.ended);
+        assert_eq!(a.answer, None);
+        a.line(r#"{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":2}"#);
+        assert!(a.ended);
+        assert_eq!(a.answer.as_deref(), Some("Done."));
     }
 
     #[test]
