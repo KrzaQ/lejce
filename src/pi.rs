@@ -61,13 +61,14 @@ pub(crate) fn args(setup: &Setup) -> io::Result<(Vec<String>, Env)> {
         }
         None => a.push("--no-tools".into()),
     }
+    let system = system_prompt(setup)?;
     if setup.project {
-        a.extend(["--append-system-prompt".into(), setup.system.clone()]);
+        a.extend(["--append-system-prompt".into(), system]);
     } else {
         a.extend([
             "--no-context-files".into(),
             "--system-prompt".into(),
-            setup.system.clone(),
+            system,
         ]);
     }
     a.extend([
@@ -130,6 +131,50 @@ fn extension(setup: &Setup, (name, text): (&str, &str)) -> io::Result<String> {
         std::fs::write(&path, text)?;
     }
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// The system prompt as pi gets it: the text, or on Windows a file with
+/// the text. pi takes either: a path to a file that exists means its
+/// contents. On Windows npm installs pi as a .cmd script, which cmd.exe
+/// runs: cmd cuts a command line at 8191 characters, and Rust refuses to
+/// pass it an argument with a new line. A prompt has both.
+///
+/// The file's name comes from the text, so that engines that start at the
+/// same time with other prompts never write each other's file.
+fn system_prompt(setup: &Setup) -> io::Result<String> {
+    if !cfg!(windows) || setup.host.is_remote() {
+        return Ok(setup.system.clone());
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    setup.system.hash(&mut hasher);
+    let name = format!("lejce-pi-system-{:016x}.md", hasher.finish());
+    forget_old_prompts(&setup.files);
+    let path = setup.files.join(name);
+    std::fs::create_dir_all(&setup.files)?;
+    std::fs::write(&path, &setup.system)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Removes prompt files that no engine has used for a day: a prompt often
+/// carries the time or the conversation, so each run may leave a new one.
+fn forget_old_prompts(folder: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > day);
+        let name = entry.file_name();
+        if old && name.to_string_lossy().starts_with("lejce-pi-system-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Sends one RPC command.
@@ -346,7 +391,12 @@ mod tests {
         let (args, env) = args(&setup).unwrap();
         let at = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
         assert_eq!(at("--tools"), "bash,mcp__tools__*");
-        assert_eq!(at("--append-system-prompt"), "Be brief.");
+        let system = at("--append-system-prompt");
+        if cfg!(windows) {
+            assert_eq!(std::fs::read_to_string(system).unwrap(), "Be brief.");
+        } else {
+            assert_eq!(system, "Be brief.");
+        }
         assert_eq!(at("--thinking"), "off");
         assert_eq!(std::fs::read_to_string(at("-e")).unwrap(), MCP.1);
         assert_eq!(
