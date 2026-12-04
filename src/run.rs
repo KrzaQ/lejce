@@ -1,18 +1,20 @@
 //! Running an engine: one process serves one conversation and stays alive
 //! between messages, so that the program does not pay the start-up time
 //! for each message. Each engine runs in its own process group, so that
-//! cancelling stops the tools it started too.
+//! cancelling stops the tools it started too. Windows has no process
+//! groups: there cancelling stops the engine's process tree.
 
 use crate::activity::Activity;
-use crate::host::REMOTE_PID;
+use crate::host::{self, REMOTE_PID};
 use crate::mcp::{self, McpServer};
 use crate::question::{Answer, Question};
 use crate::{claude, codex, pi, Engine, Forward, Host};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Lines};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -229,8 +231,8 @@ fn cancel(pid: u32) {
 }
 
 fn signal_group(pid: u32, signal: &str) {
-    let _ = Command::new("/bin/kill")
-        .args([format!("-{signal}"), "--".into(), format!("-{pid}")])
+    let _ = host::signal_local_group(pid, signal)
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 }
@@ -376,6 +378,7 @@ impl Conversation {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
         command.process_group(0);
         let mut child = command.spawn().map_err(io(format!("starting {engine}")))?;
         let pid = child.id();

@@ -73,7 +73,7 @@ impl Host {
     ) -> Command {
         match self {
             Host::Local { folder } => {
-                let mut command = Command::new(program);
+                let mut command = Command::new(local_program(program));
                 command.args(args);
                 command.envs(env.iter().map(|(k, v)| (k, v)));
                 if let Some(folder) = folder {
@@ -128,11 +128,7 @@ impl Host {
     pub fn signal_group(&self, pid: u32, signal: &str) -> Command {
         let words = [format!("-{signal}"), "--".into(), format!("-{pid}")];
         match self {
-            Host::Local { .. } => {
-                let mut command = Command::new("/bin/kill");
-                command.args(words);
-                command
-            }
+            Host::Local { .. } => signal_local_group(pid, signal),
             Host::Ssh { destination, .. } => {
                 let mut command = Command::new("ssh");
                 let line = format!("kill {}", words.join(" "));
@@ -141,6 +137,47 @@ impl Host {
             }
         }
     }
+}
+
+/// A command that sends `signal` ("TERM", "KILL") to the process group
+/// `pid` on this machine. Windows has no signals and no process groups:
+/// there `taskkill /T` stops the process and every process it started,
+/// and only "KILL" forces it.
+pub(crate) fn signal_local_group(pid: u32, signal: &str) -> Command {
+    if cfg!(windows) {
+        let mut command = Command::new("taskkill");
+        command.arg("/T");
+        if signal == "KILL" {
+            command.arg("/F");
+        }
+        command.args(["/PID", &pid.to_string()]);
+        command
+    } else {
+        let mut command = Command::new("/bin/kill");
+        command.args([format!("-{signal}"), "--".into(), format!("-{pid}")]);
+        command
+    }
+}
+
+/// The program to start on this machine. On Windows, `Command` finds only
+/// `.exe` files on the PATH, but npm installs engines such as pi as `.cmd`
+/// scripts: a bare name gets the first match of each PATHEXT extension.
+fn local_program(program: &str) -> std::ffi::OsString {
+    let has_folder = program.contains(['/', '\\']);
+    if !cfg!(windows) || has_folder || std::path::Path::new(program).extension().is_some() {
+        return program.into();
+    }
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for folder in std::env::split_paths(&path) {
+        for extension in extensions.split(';').filter(|e| !e.is_empty()) {
+            let candidate = folder.join(format!("{program}{extension}"));
+            if candidate.is_file() {
+                return candidate.into();
+            }
+        }
+    }
+    program.into()
 }
 
 /// A word for a POSIX shell: kept as it is when it is safe, otherwise in
@@ -208,8 +245,10 @@ mod tests {
         let host = Host::Local {
             folder: Some("/tmp".into()),
         };
-        let command = host.command("pi", &["--mode".into(), "rpc".into()]);
-        assert_eq!(command.get_program(), "pi");
+        // A name found on no PATH: on Windows an installed program would
+        // come back as its full path.
+        let command = host.command("no-such-engine", &["--mode".into(), "rpc".into()]);
+        assert_eq!(command.get_program(), "no-such-engine");
         assert_eq!(parts(&command), ["--mode", "rpc"]);
         assert_eq!(
             command.get_current_dir(),
@@ -258,6 +297,10 @@ mod tests {
             ["-T", "--", "server", "kill -TERM -- -4321"]
         );
         let local = Host::Local { folder: None }.signal_group(4321, "KILL");
-        assert_eq!(parts(&local), ["-KILL", "--", "-4321"]);
+        if cfg!(windows) {
+            assert_eq!(parts(&local), ["/T", "/F", "/PID", "4321"]);
+        } else {
+            assert_eq!(parts(&local), ["-KILL", "--", "-4321"]);
+        }
     }
 }
