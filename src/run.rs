@@ -9,7 +9,7 @@ use crate::mcp::{self, McpServer};
 use crate::question::{Answer, Question};
 use crate::{claude, codex, pi, Engine, Forward, Host};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, BufReader, Lines, Read};
+use std::io::{self, BufRead, BufReader, Lines};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
@@ -262,9 +262,7 @@ impl Canceller {
 /// takes.
 pub fn new_session_id() -> String {
     let mut bytes = [0u8; 16];
-    if let Ok(mut random) = std::fs::File::open("/dev/urandom") {
-        let _ = random.read_exact(&mut bytes);
-    }
+    crate::random::fill(&mut bytes);
     // Version 4, variant 1 (RFC 9562).
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;

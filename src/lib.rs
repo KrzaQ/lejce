@@ -16,6 +16,7 @@ pub mod host;
 pub mod mcp;
 mod pi;
 pub mod question;
+pub mod random;
 pub mod run;
 pub mod usage;
 

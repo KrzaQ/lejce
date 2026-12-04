@@ -7,7 +7,6 @@
 
 use crate::host::Forward;
 use serde_json::{json, Value};
-use std::io::Read;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -118,9 +117,7 @@ pub(crate) fn forward(servers: &[McpServer]) -> Result<(Vec<McpServer>, Vec<Forw
 /// port is free before ssh starts; a taken one stops ssh with an error.
 fn random_port() -> u16 {
     let mut bytes = [0u8; 2];
-    if let Ok(mut random) = std::fs::File::open("/dev/urandom") {
-        let _ = random.read_exact(&mut bytes);
-    }
+    crate::random::fill(&mut bytes);
     20000 + u16::from_le_bytes(bytes) % 40000
 }
 
