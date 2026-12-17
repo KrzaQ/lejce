@@ -524,13 +524,30 @@ impl Conversation {
         let servers: Vec<&str> = self.servers.iter().map(String::as_str).collect();
         let mut activity = Activity::new(self.engine, &servers);
         activity.model = self.model.clone();
-        let answer = self.turn(message, &mut activity, progress, ask);
+        let answer = self.turn(Some(message), &mut activity, progress, ask);
         Outcome { activity, answer }
     }
 
+    /// Asks the engine to compact its context now, as it does by itself
+    /// when the context is nearly full: the engine replaces the older
+    /// messages with a summary. The answer is empty, and
+    /// `Activity::compacted` holds the tokens before and after. Claude Code
+    /// gets `/compact`, pi its `compact` command. Codex cannot do it here.
+    pub fn compact(&mut self, progress: &dyn Fn(&Activity)) -> Outcome {
+        let servers: Vec<&str> = self.servers.iter().map(String::as_str).collect();
+        let mut activity = Activity::new(self.engine, &servers);
+        activity.model = self.model.clone();
+        let answer = match self.engine {
+            Engine::Codex => Err(Error::Setup("Codex cannot compact its context here".into())),
+            _ => self.turn(None, &mut activity, progress, &|_| Answer::Unanswered),
+        };
+        Outcome { activity, answer }
+    }
+
+    /// One message, or a compaction when `message` is None.
     fn turn(
         &mut self,
-        message: &str,
+        message: Option<&str>,
         activity: &mut Activity,
         progress: &dyn Fn(&Activity),
         ask: &dyn Fn(&Question) -> Answer,
@@ -544,14 +561,17 @@ impl Conversation {
             });
         }
         self.messages += 1;
-        let command = match engine {
-            Engine::Claude => {
-                json!({ "type": "user", "message": { "role": "user", "content": message } })
+        let command = match (engine, message) {
+            (Engine::Claude, message) => {
+                let content = message.unwrap_or("/compact");
+                json!({ "type": "user", "message": { "role": "user", "content": content } })
             }
-            Engine::Pi => {
+            (Engine::Pi, None) => json!({ "id": "compact", "type": "compact" }),
+            (Engine::Pi, Some(message)) => {
                 json!({ "id": format!("prompt-{}", self.messages), "type": "prompt", "message": message })
             }
-            Engine::Codex => {
+            (Engine::Codex, message) => {
+                let message = message.unwrap_or_default();
                 codex::turn(self.effort.as_deref(), &self.thread, self.messages, message)
             }
         };

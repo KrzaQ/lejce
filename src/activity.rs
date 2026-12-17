@@ -113,6 +113,8 @@ pub struct Activity {
     /// The final answer and the error, when the engine has finished.
     pub answer: Option<String>,
     pub error: Option<String>,
+    /// The engine compacted its context: the tokens before and after.
+    pub compacted: Option<(u64, u64)>,
     /// The engine has finished the message and waits for the next one.
     pub(crate) ended: bool,
     /// The model, for engines that report usage without it (Codex).
@@ -143,6 +145,7 @@ impl Activity {
             limits: Vec::new(),
             answer: None,
             error: None,
+            compacted: None,
             ended: false,
             model: String::new(),
         }
@@ -267,6 +270,9 @@ impl Activity {
         if !self.thinking.trim().is_empty() {
             value["thinking"] = json!(self.thinking.trim());
         }
+        if let Some((before, after)) = self.compacted {
+            value["compacted"] = json!({ "before": before, "after": after });
+        }
         value
     }
 
@@ -325,6 +331,19 @@ impl Activity {
                     }
                     _ => false,
                 }
+            }
+            // A compaction (`/compact`, or Claude Code's own when the context is
+            // full): the context shrinks to the summary. The result after it
+            // has no turn and no text, and it ends the message.
+            Some("system") if e["subtype"] == "compact_boundary" => {
+                let meta = &e["compact_metadata"];
+                let before = meta["pre_tokens"].as_u64().unwrap_or(0);
+                let after = meta["post_tokens"].as_u64().unwrap_or(0);
+                self.compacted = Some((before, after));
+                if after > 0 {
+                    self.context = after;
+                }
+                true
             }
             // The plan's usage limits.
             Some("rate_limit_event") => {
@@ -390,7 +409,8 @@ impl Activity {
             Some("result")
                 if e["num_turns"].as_u64() == Some(0)
                     && str(&e["result"]).trim().is_empty()
-                    && !e["is_error"].as_bool().unwrap_or(false) =>
+                    && !e["is_error"].as_bool().unwrap_or(false)
+                    && self.compacted.is_none() =>
             {
                 false
             }
@@ -818,6 +838,24 @@ mod tests {
                 cost: Some(0.08),
                 ms: None,
             }]
+        );
+    }
+
+    #[test]
+    fn claude_compaction_ends_with_an_empty_result() {
+        let mut a = Activity::new(Engine::Claude, &[]);
+        a.line(r#"{"type":"system","subtype":"status","status":"compacting"}"#);
+        a.line(r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":35771,"post_tokens":12257}}"#);
+        assert_eq!(a.compacted, Some((35771, 12257)));
+        assert_eq!(a.context, 12257);
+        a.line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"","num_turns":0}"#,
+        );
+        assert!(a.ended);
+        assert_eq!(a.answer.as_deref(), Some(""));
+        assert_eq!(
+            a.to_json()["compacted"],
+            json!({ "before": 35771, "after": 12257 })
         );
     }
 

@@ -17,6 +17,8 @@
 //!   --allow              answer the engine's questions with yes, or with
 //!                        the first option (otherwise: no answer)
 //!
+//! A line "/compact" compacts the engine's context instead.
+//!
 //! It prints the session id first, so that a later run can resume it.
 
 use lejce::{
@@ -115,8 +117,16 @@ fn main() {
     let allow = args.iter().any(|a| a == "--allow");
     for line in std::io::stdin().lock().lines() {
         let Ok(message) = line else { break };
-        let outcome = conversation.send(&message, &|_| {}, &|q| ask(q, allow));
+        // "/compact" asks the engine to compact its context.
+        let outcome = if message.trim() == "/compact" {
+            conversation.compact(&|_| {})
+        } else {
+            conversation.send(&message, &|_| {}, &|q| ask(q, allow))
+        };
         let a = &outcome.activity;
+        if let Some((before, after)) = a.compacted {
+            eprintln!("[compacted: {before} -> {after} tokens]");
+        }
         let tools: Vec<&str> = a.steps.iter().map(|s| s.name.as_str()).collect();
         eprintln!(
             "[{} in, {} out, context {}, tools {:?}]",

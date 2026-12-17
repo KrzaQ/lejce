@@ -60,6 +60,11 @@ files and its own settings there (`CLAUDE.md`, memory, hooks).
   work still runs, and the real answer comes in a later `result`, after
   the message has ended. Lejce therefore starts Claude Code with
   `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.
+- `Conversation::compact` asks the engine to compact its context now:
+  Claude Code gets `/compact`, pi its `compact` command. Claude Code
+  reports it with a `compact_boundary` event and ends with an empty
+  `result` with no turn. `Activity::compacted` holds the tokens before
+  and after. Codex cannot do it here.
 - A subagent's tool calls come as whole messages marked with
   `parent_tool_use_id`. `Activity` keeps them as steps under the step that
   started the subagent, and `to_json` puts them in that step's `steps`.

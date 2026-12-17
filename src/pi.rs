@@ -213,6 +213,17 @@ pub(crate) fn record(
             activity.ended = true;
             false
         }
+        // The answer to `compact`: the context is now the summary.
+        Some("response") if record["command"] == "compact" => {
+            let data = &record["data"];
+            let before = data["tokensBefore"].as_u64().unwrap_or(0);
+            let after = data["estimatedTokensAfter"].as_u64().unwrap_or(0);
+            activity.compacted = Some((before, after));
+            activity.set_context(Some(after), None);
+            activity.answer = Some(String::new());
+            activity.ended = true;
+            true
+        }
         // The prompt did not start any work (a command, for example).
         Some("response")
             if record["command"] == "prompt" && record["data"]["disposition"] == "handled" =>
@@ -318,6 +329,17 @@ mod tests {
     use crate::run::Tools;
     use crate::{Engine, Host};
     use std::cell::RefCell;
+
+    #[test]
+    fn compact_answer_ends_with_the_new_context() {
+        let mut activity = Activity::new(Engine::Pi, &[]);
+        let line = r#"{"type":"response","id":"compact","command":"compact","success":true,"data":{"summary":"…","tokensBefore":150000,"estimatedTokensAfter":32000}}"#;
+        record(line, &mut None, &mut activity, &|_| unreachable!());
+        assert!(activity.ended);
+        assert_eq!(activity.compacted, Some((150000, 32000)));
+        assert_eq!(activity.context, 32000);
+        assert_eq!(activity.answer.as_deref(), Some(""));
+    }
 
     #[test]
     fn select_returns_the_option_itself() {
