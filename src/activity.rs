@@ -115,6 +115,9 @@ pub struct Activity {
     pub error: Option<String>,
     /// The engine compacted its context: the tokens before and after.
     pub compacted: Option<(u64, u64)>,
+    /// The connection to a remote engine dropped, and Lejce connects again:
+    /// the attempt it makes now. The engine goes on there meanwhile.
+    pub reconnecting: Option<u32>,
     /// The engine has finished the message and waits for the next one.
     pub(crate) ended: bool,
     /// The model, for engines that report usage without it (Codex).
@@ -146,6 +149,7 @@ impl Activity {
             answer: None,
             error: None,
             compacted: None,
+            reconnecting: None,
             ended: false,
             model: String::new(),
         }
@@ -272,6 +276,9 @@ impl Activity {
         }
         if let Some((before, after)) = self.compacted {
             value["compacted"] = json!({ "before": before, "after": after });
+        }
+        if let Some(attempt) = self.reconnecting {
+            value["reconnecting"] = json!(attempt);
         }
         value
     }

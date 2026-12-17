@@ -5,20 +5,28 @@
 //! groups: there cancelling stops the engine's process tree.
 
 use crate::activity::Activity;
+use crate::detached::{self, Markers};
 use crate::host::{self, REMOTE_PID};
 use crate::mcp::{self, McpServer};
 use crate::question::{Answer, Question};
 use crate::{claude, codex, pi, Engine, Forward, Host};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, BufReader, Lines};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{error, fmt};
+
+/// Writes a line to the engine: the engines' answers to its requests go
+/// this way, so that a remote engine gets them after a dropped connection
+/// too.
+pub(crate) type Reply<'a> = dyn FnMut(&Value) -> io::Result<()> + 'a;
 
 /// The tools of a conversation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -144,8 +152,11 @@ impl error::Error for Error {
 
 /// An engine process, so that it can be cancelled.
 struct Running {
-    /// The local process: the engine, or ssh for a remote engine.
+    /// The conversation's key: its first local process.
     pid: u32,
+    /// The local process now: the engine, or ssh for a remote engine. A
+    /// remote engine gets a new ssh after a dropped connection.
+    local: u32,
     cancelled: bool,
     remote: Option<Remote>,
 }
@@ -209,25 +220,32 @@ pub fn cancel_all() {
 /// machine too, from another thread, so that the caller does not wait for
 /// the connection.
 fn cancel(pid: u32) {
-    let remote = {
+    let (local, remote) = {
         let mut running = RUNNING.lock().unwrap();
         match running.iter_mut().find(|r| r.pid == pid) {
             Some(r) => {
                 r.cancelled = true;
-                r.remote.clone()
+                (r.local, r.remote.clone())
             }
             None => return,
         }
     };
-    eprintln!("engine: cancelling process group {pid}");
+    eprintln!("engine: cancelling process group {local}");
     if let Some(remote) = remote {
         std::thread::spawn(move || remote.stop());
     }
-    signal_group(pid, "TERM");
+    signal_group(local, "TERM");
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(1));
-        signal_group(pid, "KILL");
+        signal_group(local, "KILL");
     });
+}
+
+/// The local process of conversation `pid` is now `local`.
+fn set_local(pid: u32, local: u32) {
+    if let Some(r) = RUNNING.lock().unwrap().iter_mut().find(|r| r.pid == pid) {
+        r.local = local;
+    }
 }
 
 fn signal_group(pid: u32, signal: &str) {
@@ -330,12 +348,15 @@ pub struct Conversation {
     /// pi: check at the first message that the resumed session exists.
     check_resume: bool,
     child: Child,
+    /// The key in RUNNING: the first local process.
     pid: u32,
     input: Option<ChildStdin>,
-    output: Lines<BufReader<ChildStdout>>,
+    output: Output,
     /// What the engine wrote to its error output.
     errors: Arc<Mutex<String>>,
     reader: Option<JoinHandle<()>>,
+    /// Over SSH: the engine that runs detached there.
+    detached: Option<Detached>,
     messages: u64,
     /// Codex: the thread, the model it reports, and the effort per turn.
     thread: String,
@@ -345,6 +366,170 @@ pub struct Conversation {
 
 /// At most this much of the engine's error output is kept: the latest.
 const ERRORS: usize = 16 * 1024;
+
+/// The engine's output, line by line, with the bytes of the whole lines
+/// read so far. A line that a dropped connection cut off does not count:
+/// after a new connection it comes again, whole.
+struct Output {
+    reader: BufReader<ChildStdout>,
+    offset: u64,
+}
+
+impl Iterator for Output {
+    type Item = io::Result<String>;
+
+    fn next(&mut self) -> Option<io::Result<String>> {
+        let mut line = Vec::new();
+        match self.reader.read_until(b'\n', &mut line) {
+            Ok(0) => None,
+            Ok(n) if line.ends_with(b"\n") => {
+                self.offset += n as u64;
+                line.pop();
+                if line.ends_with(b"\r") {
+                    line.pop();
+                }
+                Some(Ok(String::from_utf8_lossy(&line).into_owned()))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }
+}
+
+/// A remote engine that runs detached from its connection (`detached`).
+struct Detached {
+    destination: String,
+    id: String,
+    forwards: Vec<Forward>,
+    /// What the current connection reports.
+    markers: Arc<Markers>,
+    /// The engine's process group there, shared with RUNNING.
+    pid: Arc<Mutex<Option<u32>>>,
+    /// The lines sent, each with the size of `in` once it is there, that
+    /// the remote side has not confirmed yet.
+    unconfirmed: VecDeque<(u64, String)>,
+    /// The size of `in` once every line sent so far is there.
+    sent: u64,
+    /// The run's folder is gone: the remote machine restarted, say.
+    gone: bool,
+}
+
+impl Detached {
+    /// Forgets the lines that the remote side has confirmed.
+    fn prune(&mut self) {
+        let confirmed = self.markers.confirmed.load(Ordering::SeqCst);
+        while self
+            .unconfirmed
+            .front()
+            .is_some_and(|(end, _)| *end <= confirmed)
+        {
+            self.unconfirmed.pop_front();
+        }
+    }
+}
+
+/// A running local process: the engine, or ssh to the engine.
+struct Link {
+    child: Child,
+    pid: u32,
+    input: Option<ChildStdin>,
+    stdout: ChildStdout,
+    reader: JoinHandle<()>,
+}
+
+/// Starts `command` with its pipes. Its error output goes to `errors`,
+/// except the lines that `markers` reads, and a `lejce-pid` line that
+/// fills `remote_pid`.
+fn spawn(
+    mut command: Command,
+    errors: &Arc<Mutex<String>>,
+    markers: Option<Arc<Markers>>,
+    remote_pid: Option<Arc<Mutex<Option<u32>>>>,
+) -> io::Result<Link> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let errors = Arc::clone(errors);
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        while matches!(stderr.read_line(&mut line), Ok(n) if n > 0) {
+            if markers.as_ref().is_some_and(|m| m.read(&line)) {
+                line.clear();
+                continue;
+            }
+            // The remote shell's first line: the engine's pid.
+            let reported = line
+                .strip_prefix(REMOTE_PID)
+                .and_then(|rest| rest.trim().parse::<u32>().ok());
+            if let (Some(slot), Some(pid)) = (&remote_pid, reported) {
+                let mut slot = slot.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(pid);
+                    line.clear();
+                    continue;
+                }
+            }
+            let mut text = errors.lock().unwrap();
+            text.push_str(&line);
+            if text.len() > ERRORS * 2 {
+                let mut cut = text.len() - ERRORS;
+                while !text.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                text.drain(..cut);
+            }
+            line.clear();
+        }
+    });
+    Ok(Link {
+        input: child.stdin.take(),
+        stdout: child.stdout.take().expect("piped stdout"),
+        child,
+        pid,
+        reader,
+    })
+}
+
+/// Starts a detached engine on `destination`: `line` is its command line.
+fn start_detached(destination: &str, id: &str, line: &str) -> io::Result<()> {
+    let mut start = host::ssh(destination, &detached::start(id), &[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    start
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(detached::runner(id, line).as_bytes())?;
+    let out = start.wait_with_output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
+/// How long to wait before attempt `n` to connect again: soon at first,
+/// then every half a minute.
+fn backoff(n: u32) -> Duration {
+    Duration::from_secs(match n {
+        1 => 1,
+        2 => 3,
+        3 => 5,
+        4 => 10,
+        5 => 20,
+        _ => 30,
+    })
+}
 
 /// The setup as the engine's machine sees it, and the ports to forward
 /// there. On this machine it stays as it is.
@@ -373,57 +558,51 @@ impl Conversation {
             Engine::Pi => pi::args(setup).map_err(io(format!("writing the {engine} extension")))?,
             Engine::Codex => (codex::args(setup), Vec::new()),
         };
-        let mut command = setup.host.launch(engine.name(), &args, &env, forwards);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child = command.spawn().map_err(io(format!("starting {engine}")))?;
-        let pid = child.id();
-        let remote = setup.host.is_remote().then(|| Remote {
+        let errors = Arc::new(Mutex::new(String::new()));
+        let mut detached = None;
+        let command = match &setup.host {
+            Host::Ssh {
+                destination,
+                folder,
+            } => {
+                let id = detached::new_id();
+                let line = host::command_line(folder.as_deref(), engine.name(), &args, &env);
+                start_detached(destination, &id, &line).map_err(|error| Error::Failed {
+                    engine,
+                    message: error.to_string(),
+                })?;
+                let pid = Arc::new(Mutex::new(None));
+                let markers = Arc::new(Markers::new(Arc::clone(&pid)));
+                let command = host::ssh(destination, &detached::attach(&id, 0), forwards);
+                detached = Some(Detached {
+                    destination: destination.clone(),
+                    id,
+                    forwards: forwards.clone(),
+                    markers,
+                    pid,
+                    unconfirmed: VecDeque::new(),
+                    sent: 0,
+                    gone: false,
+                });
+                command
+            }
+            Host::Local { .. } => setup.host.launch(engine.name(), &args, &env, forwards),
+        };
+        let markers = detached.as_ref().map(|d| Arc::clone(&d.markers));
+        let remote_pid = detached.as_ref().map(|d| Arc::clone(&d.pid));
+        let link = spawn(command, &errors, markers, remote_pid.clone())
+            .map_err(io(format!("starting {engine}")))?;
+        let pid = link.pid;
+        let remote = remote_pid.map(|pid| Remote {
             host: setup.host.clone(),
-            pid: Arc::new(Mutex::new(None)),
+            pid,
         });
         RUNNING.lock().unwrap().push(Running {
             pid,
+            local: pid,
             cancelled: false,
-            remote: remote.clone(),
+            remote,
         });
-        let errors = Arc::new(Mutex::new(String::new()));
-        let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
-        let reader = {
-            let errors = Arc::clone(&errors);
-            let remote_pid = remote.as_ref().map(|r| Arc::clone(&r.pid));
-            std::thread::spawn(move || {
-                let mut line = String::new();
-                while matches!(stderr.read_line(&mut line), Ok(n) if n > 0) {
-                    // The remote shell's first line: the engine's pid.
-                    let reported = line
-                        .strip_prefix(REMOTE_PID)
-                        .and_then(|rest| rest.trim().parse::<u32>().ok());
-                    if let (Some(slot), Some(pid)) = (&remote_pid, reported) {
-                        let mut slot = slot.lock().unwrap();
-                        if slot.is_none() {
-                            *slot = Some(pid);
-                            line.clear();
-                            continue;
-                        }
-                    }
-                    let mut text = errors.lock().unwrap();
-                    text.push_str(&line);
-                    if text.len() > ERRORS * 2 {
-                        let mut cut = text.len() - ERRORS;
-                        while !text.is_char_boundary(cut) {
-                            cut += 1;
-                        }
-                        text.drain(..cut);
-                    }
-                    line.clear();
-                }
-            })
-        };
         let session = match &setup.session {
             Session::None => None,
             Session::New(id) | Session::Resume(id) => Some(id.clone()),
@@ -438,17 +617,29 @@ impl Conversation {
                 .collect(),
             session,
             check_resume: engine == Engine::Pi && matches!(setup.session, Session::Resume(_)),
-            input: child.stdin.take(),
-            output: BufReader::new(child.stdout.take().expect("piped stdout")).lines(),
-            child,
+            input: link.input,
+            output: Output {
+                reader: BufReader::new(link.stdout),
+                offset: 0,
+            },
+            child: link.child,
             pid,
             errors,
-            reader: Some(reader),
+            reader: Some(link.reader),
+            detached,
             messages: 0,
             thread: String::new(),
             model: setup.model.clone(),
             effort: setup.effort.clone(),
         };
+        // A detached engine: wait until the connection is up, so that a
+        // connection that cannot start (a wrong host, a taken port) fails
+        // here, as a local engine that cannot start does.
+        if conversation.detached.is_some() {
+            conversation
+                .wait_connected()
+                .map_err(|message| Error::Failed { engine, message })?;
+        }
         if engine == Engine::Codex {
             conversation.codex_thread(setup)?;
         }
@@ -580,13 +771,16 @@ impl Conversation {
         let mut shown = Instant::now();
         let mut steps = 0;
         while !activity.ended {
-            let Some(Ok(line)) = self.output.next() else {
+            let Some(line) = self.next_line(activity, progress) else {
                 break;
             };
-            let asked = match engine {
-                Engine::Claude => claude::record(&line, &mut self.input, activity, ask),
-                Engine::Pi => pi::record(&line, &mut self.input, activity, ask),
-                Engine::Codex => codex::record(&line, &mut self.input, activity, ask),
+            let asked = {
+                let mut reply = |answer: &Value| self.write(answer);
+                match engine {
+                    Engine::Claude => claude::record(&line, &mut reply, activity, ask),
+                    Engine::Pi => pi::record(&line, &mut reply, activity, ask),
+                    Engine::Codex => codex::record(&line, &mut reply, activity, ask),
+                }
             };
             if asked {
                 progress(activity);
@@ -629,11 +823,28 @@ impl Conversation {
             return Some(Error::Cancelled);
         }
         self.input.take();
-        let status = self.child.wait().ok()?;
+        let mut status = self.child.wait().ok()?;
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
         let stderr = self.stderr();
+        if let Some(d) = &self.detached {
+            if d.gone {
+                return Some(Error::Failed {
+                    engine: self.engine,
+                    message: format!(
+                        "the engine's process on {} is gone; send the message again",
+                        d.destination
+                    ),
+                });
+            }
+            // The connection ends well; the engine's own status counts.
+            if d.markers.exit.lock().unwrap().is_some_and(|code| code == 0) {
+                status = ExitStatus::default();
+            } else {
+                status = failed_status();
+            }
+        }
         Some(match &activity.error {
             Some(message) => Error::Failed {
                 engine: self.engine,
@@ -672,9 +883,194 @@ impl Conversation {
     }
 
     fn write(&mut self, command: &Value) -> io::Result<()> {
-        match self.input.as_mut() {
-            Some(stdin) => pi::send(stdin, command),
+        let line = command.to_string();
+        let written = match self.input.as_mut() {
+            Some(stdin) => writeln!(stdin, "{line}"),
             None => Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        // A detached engine keeps each line until the remote side confirms
+        // it, and sends it again after a dropped connection. A failed
+        // write is no failure there.
+        if let Some(d) = self.detached.as_mut() {
+            d.prune();
+            d.sent += line.len() as u64 + 1;
+            d.unconfirmed.push_back((d.sent, line));
+            return Ok(());
+        }
+        written
+    }
+
+    /// The next line of the engine's output. A detached engine's dropped
+    /// connection is not the end: connect again, and read on from where it
+    /// stopped. None at the real end: the engine quit, or the program
+    /// cancelled.
+    fn next_line(
+        &mut self,
+        activity: &mut Activity,
+        progress: &dyn Fn(&Activity),
+    ) -> Option<String> {
+        loop {
+            if let Some(Ok(line)) = self.output.next() {
+                return Some(line);
+            }
+            let d = self.detached.as_ref()?;
+            if cancelled(self.pid) || d.markers.exit.lock().unwrap().is_some() {
+                return None;
+            }
+            if !self.reconnect(activity, progress) {
+                return None;
+            }
+        }
+    }
+
+    /// Connects to the detached engine again, until it works or the
+    /// program cancels. `Activity::reconnecting` counts the attempts, for
+    /// the program to show. False when it cannot go on: cancelled, or the
+    /// run is gone.
+    fn reconnect(&mut self, activity: &mut Activity, progress: &dyn Fn(&Activity)) -> bool {
+        self.drop_connection();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            activity.reconnecting = Some(attempt);
+            progress(activity);
+            let wait = Instant::now();
+            while wait.elapsed() < backoff(attempt) {
+                if cancelled(self.pid) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            match self.connect() {
+                Ok(()) => {
+                    activity.reconnecting = None;
+                    progress(activity);
+                    return true;
+                }
+                Err(Retry::Gone) => {
+                    if let Some(d) = self.detached.as_mut() {
+                        d.gone = true;
+                    }
+                    return false;
+                }
+                Err(Retry::Later) => {}
+            }
+        }
+    }
+
+    /// Ends the current connection to a detached engine, which goes on.
+    fn drop_connection(&mut self) {
+        self.input.take();
+        let local = self.child.id();
+        signal_group(local, "KILL");
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+
+    /// One attempt to connect to the detached engine: read its output on
+    /// from the offset, and send again what its input does not have yet.
+    fn connect(&mut self) -> Result<(), Retry> {
+        let d = self.detached.as_mut().expect("a detached engine");
+        let markers = Arc::new(Markers::new(Arc::clone(&d.pid)));
+        let command = host::ssh(
+            &d.destination,
+            &detached::attach(&d.id, self.output.offset),
+            &d.forwards,
+        );
+        let before = self.errors.lock().unwrap().len();
+        let link = spawn(command, &self.errors, Some(Arc::clone(&markers)), None)
+            .map_err(|_| Retry::Later)?;
+        d.markers = markers;
+        set_local(self.pid, link.pid);
+        self.child = link.child;
+        self.input = link.input;
+        self.output = Output {
+            reader: BufReader::new(link.stdout),
+            offset: self.output.offset,
+        };
+        self.reader = Some(link.reader);
+        if let Err(message) = self.wait_connected() {
+            let code = self.child.try_wait().ok().flatten().and_then(|s| s.code());
+            self.drop_connection();
+            if code == Some(3) {
+                return Err(Retry::Gone);
+            }
+            // A dropped connection may still hold a forwarded port on the
+            // remote side. Free it for the next attempt.
+            let errors = self.errors.lock().unwrap();
+            let new = errors.get(before..).unwrap_or_default();
+            if new.contains("port forwarding failed") || message.contains("port forwarding failed")
+            {
+                drop(errors);
+                self.free_ports();
+            }
+            return Err(Retry::Later);
+        }
+        // Send again what the remote input does not have yet: whole lines,
+        // and the rest of a line that the drop cut off.
+        let d = self.detached.as_mut().expect("a detached engine");
+        let size = d.markers.size.lock().unwrap().unwrap_or(0);
+        d.markers.confirmed.fetch_max(size, Ordering::SeqCst);
+        d.prune();
+        let again: Vec<Vec<u8>> = d
+            .unconfirmed
+            .iter()
+            .map(|(end, line)| {
+                let mut bytes = line.clone().into_bytes();
+                bytes.push(b'\n');
+                let start = end - bytes.len() as u64;
+                let skip = size.saturating_sub(start) as usize;
+                bytes[skip.min(bytes.len())..].to_vec()
+            })
+            .collect();
+        if let Some(stdin) = self.input.as_mut() {
+            for bytes in again {
+                let _ = stdin.write_all(&bytes);
+            }
+            let _ = stdin.flush();
+        }
+        Ok(())
+    }
+
+    /// Waits until the connection to the detached engine reports the size
+    /// of its input: then it is up. Err: why it ended first.
+    fn wait_connected(&mut self) -> Result<(), String> {
+        let started = Instant::now();
+        loop {
+            let d = self.detached.as_ref().expect("a detached engine");
+            if d.markers.size.lock().unwrap().is_some() {
+                return Ok(());
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                if let Some(reader) = self.reader.take() {
+                    let _ = reader.join();
+                }
+                let stderr = self.stderr();
+                return Err(if stderr.is_empty() {
+                    format!("ssh ended: {status}")
+                } else {
+                    stderr
+                });
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                return Err("no connection within 30 seconds".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Frees the remote ports of the forwards, which a dropped connection
+    /// may still hold there.
+    fn free_ports(&self) {
+        let Some(d) = &self.detached else { return };
+        for f in &d.forwards {
+            let _ = host::ssh(&d.destination, &detached::free_port(f.remote), &[])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
 
@@ -690,6 +1086,23 @@ impl Conversation {
 
     /// The exit status, the error output, and whether it was cancelled.
     fn finish(mut self) -> (io::Result<ExitStatus>, String, bool) {
+        if let Some(d) = self.detached.take() {
+            // The engine waits for its next message there: stop it, and
+            // the connection ends with it.
+            let _ = host::ssh(&d.destination, &detached::close(&d.id), &[])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let exited = d.markers.exit.lock().unwrap().unwrap_or(0);
+            self.drop_connection();
+            let status = if exited == 0 || d.markers.exit.lock().unwrap().is_none() {
+                ExitStatus::default()
+            } else {
+                failed_status()
+            };
+            return (Ok(status), self.stderr(), cancelled(self.pid));
+        }
         self.input.take();
         let status = self.child.wait();
         if let Some(reader) = self.reader.take() {
@@ -699,10 +1112,43 @@ impl Conversation {
     }
 }
 
+/// Why connecting to a detached engine did not work.
+enum Retry {
+    /// Try again later: no network, say.
+    Later,
+    /// The run is gone.
+    Gone,
+}
+
+/// An exit status that says the engine failed.
+fn failed_status() -> ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(1 << 8)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(1)
+    }
+}
+
 impl Drop for Conversation {
     /// A conversation that is dropped without `close` may be in the middle
     /// of a message: stop the engine, so that nothing runs on unseen.
     fn drop(&mut self) {
+        // A detached engine outlives the connection: stop it there, from
+        // another thread, so that dropping does not wait for the network.
+        if let Some(d) = self.detached.take() {
+            std::thread::spawn(move || {
+                let _ = host::ssh(&d.destination, &detached::close(&d.id), &[])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            });
+        }
         let mut stopped = cancelled(self.pid);
         if self.input.is_some() || self.reader.is_some() {
             self.input.take();

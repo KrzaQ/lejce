@@ -11,6 +11,7 @@
 pub mod activity;
 mod claude;
 mod codex;
+mod detached;
 pub mod engine;
 pub mod host;
 pub mod mcp;

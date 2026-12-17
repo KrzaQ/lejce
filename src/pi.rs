@@ -7,11 +7,11 @@
 
 use crate::activity::Activity;
 use crate::question::{Answer, Question};
-use crate::run::{Permissions, Session, Setup};
+use crate::run::{Permissions, Reply, Session, Setup};
 use crate::Host;
 use serde_json::{json, Value};
 use std::io::{self, Write};
-use std::process::{ChildStdin, Stdio};
+use std::process::Stdio;
 
 /// Environment variables for the engine.
 type Env = Vec<(String, String)>;
@@ -177,18 +177,13 @@ fn forget_old_prompts(folder: &std::path::Path) {
     }
 }
 
-/// Sends one RPC command.
-pub(crate) fn send(stdin: &mut ChildStdin, command: &Value) -> io::Result<()> {
-    writeln!(stdin, "{command}")
-}
-
 /// Handles what only pi's RPC mode sends: answers to commands, the end of
 /// the work, and questions from its extensions. Marks the activity ended
 /// when pi waits for the next message. Returns true after a question, so
 /// the program shows its work again.
 pub(crate) fn record(
     line: &str,
-    input: &mut Option<ChildStdin>,
+    reply: &mut Reply,
     activity: &mut Activity,
     ask: &dyn Fn(&Question) -> Answer,
 ) -> bool {
@@ -234,13 +229,7 @@ pub(crate) fn record(
         // pi will not go on by itself. Ask how full the context is; the
         // answer ends the message.
         Some("agent_settled") => {
-            let asked = input.as_mut().map(|stdin| {
-                send(
-                    stdin,
-                    &json!({ "id": "stats", "type": "get_session_stats" }),
-                )
-            });
-            if !matches!(asked, Some(Ok(()))) {
+            if reply(&json!({ "id": "stats", "type": "get_session_stats" })).is_err() {
                 activity.ended = true;
             }
             false
@@ -249,9 +238,7 @@ pub(crate) fn record(
             let Some(answer) = dialog(&record, ask) else {
                 return false;
             };
-            if let Some(stdin) = input.as_mut() {
-                let _ = send(stdin, &answer);
-            }
+            let _ = reply(&answer);
             true
         }
         _ => false,
@@ -334,7 +321,7 @@ mod tests {
     fn compact_answer_ends_with_the_new_context() {
         let mut activity = Activity::new(Engine::Pi, &[]);
         let line = r#"{"type":"response","id":"compact","command":"compact","success":true,"data":{"summary":"…","tokensBefore":150000,"estimatedTokensAfter":32000}}"#;
-        record(line, &mut None, &mut activity, &|_| unreachable!());
+        record(line, &mut |_| Ok(()), &mut activity, &|_| unreachable!());
         assert!(activity.ended);
         assert_eq!(activity.compacted, Some((150000, 32000)));
         assert_eq!(activity.context, 32000);

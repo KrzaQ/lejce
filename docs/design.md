@@ -35,9 +35,35 @@ requests of its own. `codex exec` would start a process per message.
 ## Hosts
 
 An engine runs on this machine or on another machine over SSH, in a given
-folder (`Host` in `src/host.rs`). Over SSH, Lejce runs `ssh -T <destination>
-'cd <folder> && exec <engine> ...'`. The engine then reads that machine's
+folder (`Host` in `src/host.rs`). The engine then reads that machine's
 files and its own settings there (`CLAUDE.md`, memory, hooks).
+
+Over SSH the engine runs detached from the connection (`src/detached.rs`),
+because a laptop that moves to another network drops its connections. An
+engine whose pipes ran through ssh then lost the message it was sent, or
+its answer, and nobody could tell which. Now:
+
+- One ssh starts the engine in `~/.cache/lejce/runs/<id>` on the remote
+  machine, in a process group of its own. Its input is the file `in`,
+  which `tail -f` feeds to it through a fifo, so its input never ends.
+  Its output goes to the file `out`.
+- A second ssh, the connection, sends `out` from a byte offset and appends
+  each line it gets to `in`, confirming it with the new size of `in`.
+- When the connection drops, the engine goes on. Lejce connects again,
+  with waits of 1, 3, 5, 10, 20 and then 30 seconds, until it works or
+  the program cancels. `Activity::reconnecting` says which attempt it is.
+  The new connection reads `out` from where the old one stopped, and
+  Lejce sends again whatever `in` does not have yet. Nothing is lost, and
+  nothing goes twice. It works the same for every engine, because every
+  engine talks in lines of JSON.
+- A dropped connection may still hold a forwarded port on the remote side.
+  Lejce then frees it (`ss` or `lsof`) and connects again.
+- ssh runs with `ServerAliveInterval=10`, so a dead connection ends within
+  about half a minute.
+- Closing the conversation stops the engine and removes its folder. An
+  engine nobody talks to for two hours stops by itself, and a folder older
+  than a day goes when the next engine starts. A cancel while there is no
+  connection cannot reach the engine, so the idle stop ends it later.
 
 ## Conversations
 

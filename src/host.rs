@@ -89,36 +89,8 @@ impl Host {
                 if report_pid {
                     line.push_str(&format!("printf '{REMOTE_PID} %s\\n' $$ >&2; "));
                 }
-                if let Some(folder) = folder {
-                    line.push_str(&format!("cd {} && ", quote(folder)));
-                }
-                line.push_str("exec ");
-                if !env.is_empty() {
-                    line.push_str("env ");
-                    for (name, value) in env {
-                        line.push_str(&quote(&format!("{name}={value}")));
-                        line.push(' ');
-                    }
-                }
-                line.push_str(&quote(program));
-                for arg in args {
-                    line.push(' ');
-                    line.push_str(&quote(arg));
-                }
-                let mut command = Command::new("ssh");
-                command.arg("-T");
-                if !forwards.is_empty() {
-                    // A port that is taken on the remote side must stop
-                    // the engine: without it, its tools would be missing.
-                    command.args(["-o", "ExitOnForwardFailure=yes"]);
-                }
-                for f in forwards {
-                    command
-                        .arg("-R")
-                        .arg(format!("{}:{}:{}", f.remote, f.host, f.port));
-                }
-                command.args(["--", destination, &line]);
-                command
+                line.push_str(&command_line(folder.as_deref(), program, args, env));
+                ssh(destination, &line, forwards)
             }
         }
     }
@@ -130,13 +102,68 @@ impl Host {
         match self {
             Host::Local { .. } => signal_local_group(pid, signal),
             Host::Ssh { destination, .. } => {
-                let mut command = Command::new("ssh");
                 let line = format!("kill {}", words.join(" "));
-                command.args(["-T", "--", destination, &line]);
-                command
+                ssh(destination, &line, &[])
             }
         }
     }
+}
+
+/// The shell line that runs `program` in `folder` on another machine:
+/// every word quoted, and the variables through `env`.
+pub(crate) fn command_line(
+    folder: Option<&str>,
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> String {
+    let mut line = String::new();
+    if let Some(folder) = folder {
+        line.push_str(&format!("cd {} && ", quote(folder)));
+    }
+    line.push_str("exec ");
+    if !env.is_empty() {
+        line.push_str("env ");
+        for (name, value) in env {
+            line.push_str(&quote(&format!("{name}={value}")));
+            line.push(' ');
+        }
+    }
+    line.push_str(&quote(program));
+    for arg in args {
+        line.push(' ');
+        line.push_str(&quote(arg));
+    }
+    line
+}
+
+/// ssh to `destination` with `script` as the remote command. `-T`, because
+/// engines talk through pipes, not a terminal. The keepalive ends a
+/// dropped connection within about half a minute, so that Lejce notices
+/// it and connects again, instead of waiting for nothing.
+pub(crate) fn ssh(destination: &str, script: &str, forwards: &[Forward]) -> Command {
+    let mut command = Command::new("ssh");
+    command.args([
+        "-T",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]);
+    if !forwards.is_empty() {
+        // A port that is taken on the remote side must stop the engine:
+        // without it, its tools would be missing.
+        command.args(["-o", "ExitOnForwardFailure=yes"]);
+    }
+    for f in forwards {
+        command
+            .arg("-R")
+            .arg(format!("{}:{}:{}", f.remote, f.host, f.port));
+    }
+    command.args(["--", destination, script]);
+    command
 }
 
 /// A command that sends `signal` ("TERM", "KILL") to the process group
@@ -233,6 +260,12 @@ mod tests {
             parts(&command),
             [
                 "-T",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "ServerAliveInterval=10",
+                "-o",
+                "ServerAliveCountMax=3",
                 "--",
                 "server",
                 "cd ~/notes && exec claude -p 'hello world'"
@@ -274,6 +307,12 @@ mod tests {
             [
                 "-T",
                 "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "ServerAliveInterval=10",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
                 "ExitOnForwardFailure=yes",
                 "-R",
                 "40000:127.0.0.1:8080",
@@ -294,7 +333,18 @@ mod tests {
         assert_eq!(command.get_program(), "ssh");
         assert_eq!(
             parts(&command),
-            ["-T", "--", "server", "kill -TERM -- -4321"]
+            [
+                "-T",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "ServerAliveInterval=10",
+                "-o",
+                "ServerAliveCountMax=3",
+                "--",
+                "server",
+                "kill -TERM -- -4321"
+            ]
         );
         let local = Host::Local { folder: None }.signal_group(4321, "KILL");
         if cfg!(windows) {

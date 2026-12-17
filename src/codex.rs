@@ -5,11 +5,9 @@
 
 use crate::activity::Activity;
 use crate::mcp::{McpServer, Transport};
-use crate::pi::send;
 use crate::question::{Answer, Question};
-use crate::run::{Permissions, Session, Setup};
+use crate::run::{Permissions, Reply, Session, Setup};
 use serde_json::{json, Value};
-use std::process::ChildStdin;
 
 /// The arguments: the app server, with the MCP servers as configuration
 /// overrides (`-c mcp_servers.<name>.command=...`).
@@ -133,7 +131,7 @@ pub(crate) fn turn(effort: Option<&str>, thread: &str, number: u64, message: &st
 /// program shows its work again.
 pub(crate) fn record(
     line: &str,
-    input: &mut Option<ChildStdin>,
+    reply: &mut Reply,
     activity: &mut Activity,
     ask: &dyn Fn(&Question) -> Answer,
 ) -> bool {
@@ -152,10 +150,8 @@ pub(crate) fn record(
         return false;
     }
     let (response, asked) = respond(&record, ask);
-    if let Some(stdin) = input.as_mut() {
-        if send(stdin, &response).is_err() {
-            activity.ended = true;
-        }
+    if reply(&response).is_err() {
+        activity.ended = true;
     }
     asked
 }
